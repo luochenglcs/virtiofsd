@@ -11,8 +11,8 @@ use std::ptr::copy_nonoverlapping;
 use std::{cmp, result};
 
 use vhost_user_backend::bitmap::BitmapMmapRegion;
-use virtio_queue::DescriptorChain;
-use vm_memory::bitmap::{Bitmap, BitmapSlice};
+use virtio_queue::{desc::split::Descriptor, DescriptorChain};
+use vm_memory::bitmap::{Bitmap, BitmapSlice, WithBitmapSlice};
 use vm_memory::{
     Address, ByteValued, GuestMemory, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion,
     VolatileMemory, VolatileMemoryError, VolatileSlice,
@@ -20,6 +20,59 @@ use vm_memory::{
 
 use crate::file_traits::FileReadWriteAtVolatile;
 use crate::oslib;
+
+/// Collect either readable or writable descriptors from `desc_chain`
+/// into a `VecDeque<VolatileSlice<'a, B>>`, sharing the implementation
+/// between [`Reader::new`] and [`Writer::new`].
+fn collect_descriptor_slices<'a, Bm, M, B>(
+    mem: &'a GuestMemoryMmap<Bm>,
+    desc_chain: DescriptorChain<M>,
+    writable: bool,
+) -> Result<VecDeque<VolatileSlice<'a, B>>>
+where
+    Bm: Bitmap + 'static,
+    for<'b> Bm: WithBitmapSlice<'b, S = B>,
+    M: Deref,
+    M::Target: GuestMemory + Sized,
+    B: BitmapSlice + 'static,
+{
+    let mut total_len: usize = 0;
+    let process = |desc: Descriptor| -> Result<VolatileSlice<'a, B>> {
+        // Verify that summing the descriptor sizes does not overflow.
+        total_len = total_len
+            .checked_add(desc.len() as usize)
+            .ok_or(Error::DescriptorChainOverflow)?;
+
+        let region = mem
+            .find_region(desc.addr())
+            .ok_or(Error::FindMemoryRegion)?;
+        let offset = desc
+            .addr()
+            .checked_sub(region.start_addr().raw_value())
+            .unwrap();
+        region
+            .deref()
+            .get_slice(offset.raw_value() as usize, desc.len() as usize)
+            .map_err(Error::VolatileMemoryError)
+    };
+
+    if writable {
+        desc_chain.writable().map(process).collect()
+    } else {
+        desc_chain.readable().map(process).collect()
+    }
+}
+
+/// Validate that summing the total length of `buffers` does not overflow.
+fn check_total_len<B: BitmapSlice>(buffers: &[VolatileSlice<'_, B>]) -> Result<()> {
+    let mut total: usize = 0;
+    for vs in buffers {
+        total = total
+            .checked_add(vs.len())
+            .ok_or(Error::DescriptorChainOverflow)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -184,48 +237,54 @@ impl<'a, B: BitmapSlice> DescriptorChainConsumer<'a, B> {
 /// descriptors after any device-readable descriptors (2.6.4.2 in Virtio Spec v1.1).
 /// Reader will skip iterating over descriptor chain when first writable
 /// descriptor is encountered.
+///
+/// The type parameter `B` is the bitmap slice type carried by each
+/// `VolatileSlice` in the underlying `DescriptorChainConsumer`. For a
+/// `GuestMemoryMmap<Bm>`, `B` will typically be `<Bm as WithBitmapSlice>::S`.
 #[derive(Clone)]
 pub struct Reader<'a, B = BitmapMmapRegion> {
     buffer: DescriptorChainConsumer<'a, B>,
 }
 
-impl<'a, B: Bitmap + BitmapSlice + 'static> Reader<'a, B> {
+impl<'a, B: BitmapSlice + 'static> Reader<'a, B> {
     /// Construct a new Reader wrapper over `desc_chain`.
-    pub fn new<M>(
-        mem: &'a GuestMemoryMmap<B>,
+    ///
+    /// `Bm` is the bitmap type of the backing `GuestMemoryMmap`. Its
+    /// associated slice type, for any lifetime, must equal `B`. This
+    /// is the case for bitmap implementations whose slice type is
+    /// itself (e.g. `BitmapMmapRegion`) or `()`.
+    pub fn new<Bm, M>(
+        mem: &'a GuestMemoryMmap<Bm>,
         desc_chain: DescriptorChain<M>,
     ) -> Result<Reader<'a, B>>
     where
+        Bm: Bitmap + 'static,
+        for<'b> Bm: WithBitmapSlice<'b, S = B>,
         M: Deref,
         M::Target: GuestMemory + Sized,
     {
-        let mut total_len: usize = 0;
-        let buffers = desc_chain
-            .readable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into reading more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len() as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
-
-                let region = mem
-                    .find_region(desc.addr())
-                    .ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr()
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len() as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a, B>>>>()?;
+        let buffers = collect_descriptor_slices::<_, _, B>(mem, desc_chain, /*writable*/ false)?;
         Ok(Reader {
             buffer: DescriptorChainConsumer {
                 buffers,
+                bytes_consumed: 0,
+            },
+        })
+    }
+
+    /// Construct a `Reader` from an already-resolved set of
+    /// `VolatileSlice`s.
+    ///
+    /// This is the lifetime-agnostic entry point: callers that have a
+    /// bitmap whose slice type depends on the borrow lifetime (e.g.
+    /// `AtomicBitmap` -> `RefSlice<'_, AtomicBitmap>`) and therefore
+    /// cannot satisfy the HRTB on [`Reader::new`] can resolve the
+    /// descriptor chain themselves and pass the resulting slices here.
+    pub fn from_slices(buffers: Vec<VolatileSlice<'a, B>>) -> Result<Reader<'a, B>> {
+        check_total_len(&buffers)?;
+        Ok(Reader {
+            buffer: DescriptorChainConsumer {
+                buffers: buffers.into(),
                 bytes_consumed: 0,
             },
         })
@@ -315,49 +374,43 @@ impl<B: BitmapSlice> io::Read for Reader<'_, B> {
 /// descriptors after any device-readable descriptors (2.6.4.2 in Virtio Spec v1.1).
 /// Writer will start iterating the descriptors from the first writable one and will
 /// assume that all following descriptors are writable.
+///
+/// See the comment on [`Reader`] for the meaning of the `B` type parameter.
 #[derive(Clone)]
 pub struct Writer<'a, B = BitmapMmapRegion> {
     buffer: DescriptorChainConsumer<'a, B>,
 }
 
-impl<'a, B: Bitmap + BitmapSlice + 'static> Writer<'a, B> {
+impl<'a, B: BitmapSlice + 'static> Writer<'a, B> {
     /// Construct a new Writer wrapper over `desc_chain`.
-    pub fn new<M>(
-        mem: &'a GuestMemoryMmap<B>,
+    ///
+    /// See [`Reader::new`] for the relationship between `Bm` and `B`.
+    pub fn new<Bm, M>(
+        mem: &'a GuestMemoryMmap<Bm>,
         desc_chain: DescriptorChain<M>,
     ) -> Result<Writer<'a, B>>
     where
+        Bm: Bitmap + 'static,
+        for<'b> Bm: WithBitmapSlice<'b, S = B>,
         M: Deref,
         M::Target: GuestMemory + Sized,
     {
-        let mut total_len: usize = 0;
-        let buffers = desc_chain
-            .writable()
-            .map(|desc| {
-                // Verify that summing the descriptor sizes does not overflow.
-                // This can happen if a driver tricks a device into writing more data than
-                // fits in a `usize`.
-                total_len = total_len
-                    .checked_add(desc.len() as usize)
-                    .ok_or(Error::DescriptorChainOverflow)?;
-
-                let region = mem
-                    .find_region(desc.addr())
-                    .ok_or(Error::FindMemoryRegion)?;
-                let offset = desc
-                    .addr()
-                    .checked_sub(region.start_addr().raw_value())
-                    .unwrap();
-                region
-                    .deref()
-                    .get_slice(offset.raw_value() as usize, desc.len() as usize)
-                    .map_err(Error::VolatileMemoryError)
-            })
-            .collect::<Result<VecDeque<VolatileSlice<'a, B>>>>()?;
-
+        let buffers = collect_descriptor_slices::<_, _, B>(mem, desc_chain, /*writable*/ true)?;
         Ok(Writer {
             buffer: DescriptorChainConsumer {
                 buffers,
+                bytes_consumed: 0,
+            },
+        })
+    }
+
+    /// Construct a `Writer` from an already-resolved set of
+    /// `VolatileSlice`s. See [`Reader::from_slices`].
+    pub fn from_slices(buffers: Vec<VolatileSlice<'a, B>>) -> Result<Writer<'a, B>> {
+        check_total_len(&buffers)?;
+        Ok(Writer {
+            buffer: DescriptorChainConsumer {
+                buffers: buffers.into(),
                 bytes_consumed: 0,
             },
         })
