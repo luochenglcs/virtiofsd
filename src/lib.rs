@@ -15,12 +15,14 @@ pub mod macros;
 pub mod oslib;
 pub mod passthrough;
 pub mod read_dir;
+#[cfg(feature = "vhost_user_daemon")]
 pub mod sandbox;
 #[cfg(feature = "seccomp")]
 pub mod seccomp;
 pub mod server;
 pub mod soft_idmap;
 pub mod util;
+#[cfg(feature = "vhost_user_daemon")]
 pub mod vhost_user;
 
 use std::ffi::{FromBytesWithNulError, FromVecWithNulError};
